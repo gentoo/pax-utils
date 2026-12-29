@@ -283,7 +283,7 @@ static void scanelf_file_get_symtabs(elfobj *elf, const void **sym, const void *
 		case DT_STRTAB:   vstr = EGET(dyn->d_un.d_val); break; \
 		case DT_STRSZ:    str_shdr.sh_size = dyn->d_un.d_val; break; \
 		case DT_HASH:     vhash = EGET(dyn->d_un.d_val); break; \
-		/*case DT_GNU_HASH: vgnu_hash = EGET(dyn->d_un.d_val); break;*/ \
+		case DT_GNU_HASH: vgnu_hash = EGET(dyn->d_un.d_val); break; \
 		} \
 	} \
 	if (!vsym || !vstr || !(vhash || vgnu_hash)) \
@@ -294,27 +294,29 @@ static void scanelf_file_get_symtabs(elfobj *elf, const void **sym, const void *
 		Elf ## B ## _Addr vaddr = EGET(phdr[i].p_vaddr); \
 		Elf ## B ## _Addr filesz = EGET(phdr[i].p_filesz); \
 		Elf ## B ## _Off offset = EGET(phdr[i].p_offset); \
-		Elf ## B ## _Off hash_offset = offset + (vhash - vaddr); \
 		\
 		if (EGET(phdr[i].p_type) != PT_LOAD) \
 			continue; \
 		\
 		if (!VALID_RANGE(elf, offset, filesz)) \
 			goto corrupt_hash; \
-		if (!VALID_RANGE(elf, hash_offset, sizeof(Elf32_Word) * 4)) \
-			goto corrupt_hash; \
 		\
-		if (vhash >= vaddr && vhash < vaddr + filesz) { \
+		if (vhash && vhash >= vaddr && vhash < vaddr + filesz) { \
+			Elf ## B ## _Off hash_offset = offset + (vhash - vaddr); \
 			/* Scan the hash table to see how many entries we have */ \
 			Elf32_Word max_sym_idx = 0; \
 			const Elf32_Word *hashtbl = elf->vdata + hash_offset; \
-			Elf32_Word b, nbuckets = EGET(hashtbl[0]); \
-			Elf32_Word nchains = EGET(hashtbl[1]); \
-			const Elf32_Word *buckets = &hashtbl[2]; \
-			const Elf32_Word *chains = &buckets[nbuckets]; \
+			Elf32_Word b, nbuckets, nchains; \
+			const Elf32_Word *buckets, *chains; \
 			Elf32_Word sym_idx; \
 			Elf32_Word chained; \
 			\
+			if (!VALID_RANGE(elf, hash_offset, sizeof(Elf32_Word) * 4)) \
+				goto corrupt_hash; \
+			nbuckets = EGET(hashtbl[0]); \
+			nchains = EGET(hashtbl[1]); \
+			buckets = &hashtbl[2]; \
+			chains = &buckets[nbuckets]; \
 			if (!VALID_RANGE(elf, hash_offset, nbuckets * (uint64_t)4)) \
 				goto corrupt_hash; \
 			if (!VALID_RANGE(elf, hash_offset, nchains * (uint64_t)4)) \
@@ -332,6 +334,47 @@ static void scanelf_file_get_symtabs(elfobj *elf, const void **sym, const void *
 				} \
 				if (chained > nchains) \
 					goto corrupt_hash; \
+			} \
+			ESET(sym_shdr.sh_size, sym_shdr.sh_entsize * max_sym_idx); \
+		} else if (!vhash && vgnu_hash && vgnu_hash >= vaddr && vgnu_hash < vaddr + filesz) { \
+			Elf ## B ## _Off gnu_hash_offset = offset + (vgnu_hash - vaddr); \
+			const Elf32_Word *hashtbl = elf->vdata + gnu_hash_offset; \
+			Elf32_Word nbuckets, symoffset, bloom_size, b, max_sym_idx = 0; \
+			uint64_t buckets_off; \
+			const Elf32_Word *buckets, *chains; \
+			\
+			if (!VALID_RANGE(elf, gnu_hash_offset, sizeof(Elf32_Word) * 4)) \
+				goto corrupt_hash; \
+			nbuckets = EGET(hashtbl[0]); \
+			symoffset = EGET(hashtbl[1]); \
+			bloom_size = EGET(hashtbl[2]); \
+			buckets_off = (uint64_t)sizeof(Elf32_Word) * 4 + \
+			              (uint64_t)bloom_size * sizeof(Elf ## B ## _Addr); \
+			if (!VALID_RANGE(elf, gnu_hash_offset, \
+			                 buckets_off + (uint64_t)nbuckets * sizeof(Elf32_Word))) \
+				goto corrupt_hash; \
+			buckets = (const Elf32_Word *)((const char *)hashtbl + buckets_off); \
+			chains = &buckets[nbuckets]; \
+			for (b = 0; b < nbuckets; ++b) { \
+				Elf32_Word idx = EGET(buckets[b]); \
+				if (idx > max_sym_idx) \
+					max_sym_idx = idx; \
+			} \
+			if (max_sym_idx >= symoffset) { \
+				Elf32_Word chain_idx = max_sym_idx - symoffset; \
+				while (1) { \
+					if (!VALID_RANGE(elf, \
+					                 (const char *)&chains[chain_idx] - elf->cdata, \
+					                 sizeof(Elf32_Word))) \
+						goto corrupt_hash; \
+					if (EGET(chains[chain_idx]) & 1) \
+						break; \
+					++chain_idx; \
+					++max_sym_idx; \
+				} \
+				++max_sym_idx; \
+			} else { \
+				max_sym_idx = symoffset; \
 			} \
 			ESET(sym_shdr.sh_size, sym_shdr.sh_entsize * max_sym_idx); \
 		} \
